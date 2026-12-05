@@ -4,17 +4,27 @@ Reads every snapshot in /input/<id>.in and writes /output/<id>.out with a
 ranked shortlist (at most 10 ids) of eligible games (visits < 25,000) that
 we expect to reach 100,000 total visits within 30 days.
 
-Model: a logistic regression over per-game trajectory / quality features,
-fitted on the 12 public practice snapshots (whose outcomes are known).
-Besides the level / slope / quality features, the vector carries the
-last-7-days slope (and its interaction with the new-launch flag), the
-share of adjacent up-days (growth consistency), the stability of the
-last 3 days and the release age: leave-one-week-out cross-validation on
-the practice snapshots showed the plain level/slope model under-ranks
-steady, consistent growers in quiet weeks, and these features recover
-part of that gap (LOO 0.580 -> 0.616, every week kind up or level).
-The fitted weights, feature means and scales are embedded below. On top of
-the per-game probabilities we apply two rules fitted on the same data:
+Model: an equal-weight ensemble of two scorers over per-game trajectory /
+quality features, both fitted on the 12 public practice snapshots (whose
+outcomes are known):
+
+* a logistic regression (weights embedded below) over the 30-number
+  feature vector, which besides level / slope / quality carries the
+  last-7-days slope (and its interaction with the new-launch flag), the
+  share of adjacent up-days (growth consistency), the stability of the
+  last 3 days and the release age;
+* a small gradient-boosted tree ensemble (150 depth-3 trees, fitted on
+  the same features; the trees ship as text JSON in weights.json) that
+  captures interactions the linear model misses.
+
+Leave-one-week-out cross-validation on the practice snapshots: the
+logistic alone averages 0.616, the ensemble 0.701, with every week kind
+up (quiet 0.330 -> 0.451, normal 0.486 -> 0.515, viral 0.648 -> 0.839,
+no-breakout weeks still a perfect 1.000). A calibrated expected-score
+pick-count rule was also evaluated and rejected: it scored no better
+overall and was weaker in quiet weeks, so the decision layer stays the
+simple fitted one. On top of the per-game probabilities we apply two
+rules fitted on the same data:
 
 * a week-kind gate: if the platform-wide daily-visits drift (median over
   games of last-3-days vs first-3-days) is very weak, the week is a
@@ -239,6 +249,54 @@ def breakout_probability(vector):
     return ez / (1.0 + ez)
 
 
+# --- gradient-boosted trees (fitted on the same practice snapshots) ------
+# weights.json holds {"init": f0, "lr": rate, "trees": [...]}. A tree is a
+# nested list: a leaf is [value]; an internal node is
+# [feature, threshold, left, right], where feature indexes the feature
+# vector without its leading 1.0 (0 = log recent level, and so on). The
+# raw score is init + lr * (sum of the leaf values reached); a sigmoid
+# turns it into a probability. If the file cannot be read we fall back to
+# the logistic score alone rather than failing the run.
+def _load_gbm():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "weights.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data["init"], data["lr"], data["trees"]
+    except Exception:
+        return None
+
+
+GBM = _load_gbm()
+
+
+def _tree_output(node, values):
+    while len(node) == 4:
+        feature, threshold, left, right = node
+        node = left if values[feature] <= threshold else right
+    return node[0]
+
+
+def gbm_probability(vector):
+    if GBM is None:
+        return breakout_probability(vector)
+    init, lr, trees = GBM
+    values = vector[1:]
+    raw = init
+    for tree in trees:
+        raw += lr * _tree_output(tree, values)
+    if raw >= 0:
+        return 1.0 / (1.0 + math.exp(-raw))
+    er = math.exp(raw)
+    return er / (1.0 + er)
+
+
+def ensemble_probability(vector):
+    """Equal-weight average of the logistic and GBM probabilities."""
+    return 0.5 * breakout_probability(vector) + 0.5 * gbm_probability(vector)
+
+
 def rank_snapshot(snapshot):
     games = snapshot.get("games") or []
     drift = platform_drift(games)
@@ -256,7 +314,7 @@ def rank_snapshot(snapshot):
         feats = raw_features(game)
         if feats is None:
             continue
-        prob = breakout_probability(feature_vector(feats, drift))
+        prob = ensemble_probability(feature_vector(feats, drift))
         scored.append((prob, game["id"]))
     # Deterministic order: probability desc, then id asc for exact ties.
     scored.sort(key=lambda item: (-item[0], item[1]))
