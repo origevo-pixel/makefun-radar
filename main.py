@@ -6,6 +6,13 @@ we expect to reach 100,000 total visits within 30 days.
 
 Model: a logistic regression over per-game trajectory / quality features,
 fitted on the 12 public practice snapshots (whose outcomes are known).
+Besides the level / slope / quality features, the vector carries the
+last-7-days slope (and its interaction with the new-launch flag), the
+share of adjacent up-days (growth consistency), the stability of the
+last 3 days and the release age: leave-one-week-out cross-validation on
+the practice snapshots showed the plain level/slope model under-ranks
+steady, consistent growers in quiet weeks, and these features recover
+part of that gap (LOO 0.580 -> 0.616, every week kind up or level).
 The fitted weights, feature means and scales are embedded below. On top of
 the per-game probabilities we apply two rules fitted on the same data:
 
@@ -32,22 +39,25 @@ TARGET_VISITS = 100_000
 MAX_PICKS = 10
 
 # --- fitted logistic model (trained on the 12 practice snapshots) --------
-# Feature order is the order produced by game_features() below; the first
-# weight is the intercept. MU / SD standardise features 1..23.
+# Feature order is the order produced by feature_vector() below; the first
+# weight is the intercept. MU / SD standardise features 1..29.
 WEIGHTS = [
-    -4.2143, -0.0188, -0.0748, 1.7899, -0.7829, 0.3677, 0.3345, -0.4951,
-    0.3556, 0.333, 0.2459, -0.2543, -0.1711, 0.9094, 0.347, 0.1924,
-    -0.2035, -0.9946, 0.0114, 0.2693, -0.1267, 1.1258, 0.5584, 0.4819,
+    -4.3421, -0.0711, 0.2848, 1.1179, -1.2589, 0.3816, 0.3935, -0.5137,
+    0.5661, 0.5692, 0.1565, 0.4174, -0.4078, 0.8042, 0.3789, 0.1828,
+    -0.2188, -0.3262, 0.3703, 0.0842, -0.129, 1.0315, 0.4333, 0.5087,
+    0.0915, 0.4836, 0.6396, -0.3701, -0.7306, -0.1377,
 ]
 MU = [
     4.6818, 0.1629, 4.6921, 0.8127, 1.0493, 1.3899, 1.7356, 0.1437,
-    0.8011, 0.1506, 0.2059, 0.1566, 1.0378, 0.986, 1.3075, 8.2254,
-    8.0594, 0.2384, 0.8523, -3.364, -3.3491, 0.2328, -0.3263,
+    0.8011, 0.1506, 0.2059, 0.1566, 1.0381, 0.986, 1.3075, 8.2254,
+    8.0594, 0.2384, 0.8523, -3.364, -3.3491, 0.2346, -0.3263, 0.1559,
+    0.4669, 0.7594, 3.5728, 0.0023, -0.007,
 ]
 SD = [
     1.5892, 1.0113, 1.577, 1.4171, 0.5969, 0.7748, 1.6858, 0.3507,
-    2.0027, 0.4364, 0.1832, 0.6877, 0.2215, 0.677, 0.894, 39.222,
-    1.3163, 0.4344, 0.2877, 1.6219, 1.6449, 1.1019, 0.89,
+    2.0027, 0.4364, 0.1832, 0.6877, 0.228, 0.677, 0.894, 39.222,
+    1.3163, 0.4344, 0.2877, 1.6219, 1.6449, 1.1044, 0.89, 1.5212,
+    0.1813, 0.2406, 1.5817, 0.6664, 1.0818,
 ]
 
 # --- fitted decision rules -------------------------------------------------
@@ -124,6 +134,40 @@ def raw_features(game):
         med_prev = nonzero[0][1]
     spike = max(daily[-1] / max(med_prev, 1.0), 0.05)
 
+    # Slope over the nonzero days inside the last 7 calendar days: how the
+    # game is moving right now, as opposed to over its whole history.
+    last7 = [(i, v) for i, v in nonzero if i >= n - 7]
+    if len(last7) > 1:
+        xs7 = [i for i, _ in last7]
+        ys7 = [math.log(v) for _, v in last7]
+        mx7 = sum(xs7) / len(xs7)
+        my7 = sum(ys7) / len(ys7)
+        var7 = sum((x - mx7) ** 2 for x in xs7)
+        slope7 = (
+            sum((x - mx7) * (y - my7) for x, y in zip(xs7, ys7)) / var7
+            if var7 > 1e-9
+            else 0.0
+        )
+    else:
+        slope7 = 0.0
+
+    # Growth consistency: of the adjacent day pairs that both had visits,
+    # the share that went up. Steady growers score high; one-spike wonders
+    # and sawtooth series score low.
+    pairs = [
+        (daily[i - 1], daily[i])
+        for i in range(1, n)
+        if daily[i] > 0 and daily[i - 1] > 0
+    ]
+    consist = (
+        sum(1 for a, b in pairs if b > a) / len(pairs) if pairs else 0.5
+    )
+
+    # Stability of the recent level: the weakest of the last 3 days
+    # relative to their mean. A breakout base holds its level; a spike
+    # that is already collapsing does not.
+    stab = (min(daily[-3:]) / recent) if recent > 0 else 0.0
+
     total14 = sum(daily)
     visits = game.get("visits") or 0
     return {
@@ -139,11 +183,15 @@ def raw_features(game):
         "sess": game.get("avg_session_min") or 0.0,
         "visits": visits,
         "nz": len(nonzero),
+        "slope7": slope7,
+        "consist": consist,
+        "stab": stab,
+        "log_dsr": math.log(game.get("days_since_release") or 99),
     }
 
 
 def feature_vector(f, drift):
-    """The 24-number vector the logistic model was fitted on."""
+    """The 30-number vector the logistic model was fitted on."""
     launch = 1.0 if f["nz"] <= 5 else 0.0
     log_recent = math.log(max(f["recent"], 1.0))
     required = (TARGET_VISITS - f["visits"]) / 30.0  # daily avg still needed
@@ -172,6 +220,12 @@ def feature_vector(f, drift):
         math.log(max(f["last"], 1.0) / required),
         f["slope"] * 10.0 * drift,
         launch * math.log(max(f["last"], 1.0) / required),
+        f["slope7"] * 10.0,
+        f["consist"],
+        f["stab"],
+        f["log_dsr"],
+        launch * f["slope7"] * 10.0,
+        (f["slope7"] - f["slope"]) * 10.0,
     ]
 
 
