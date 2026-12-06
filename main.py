@@ -1,38 +1,15 @@
 """Undervisited Radar: rank the games most likely to break out.
 
 Reads every snapshot in /input/<id>.in and writes /output/<id>.out with a
-ranked shortlist (at most 10 ids) of eligible games (visits < 25,000) that
-we expect to reach 100,000 total visits within 30 days.
+ranked shortlist (at most 10 ids) of eligible games (visits < 25,000)
+expected to reach 100,000 total visits within 30 days.
 
-Model: an equal-weight ensemble of two scorers over per-game trajectory /
-quality features, both fitted on the 12 public practice snapshots (whose
-outcomes are known):
-
-* a logistic regression (weights embedded below) over the 30-number
-  feature vector, which besides level / slope / quality carries the
-  last-7-days slope (and its interaction with the new-launch flag), the
-  share of adjacent up-days (growth consistency), the stability of the
-  last 3 days and the release age;
-* a small gradient-boosted tree ensemble (150 depth-3 trees, fitted on
-  the same features; the trees ship as text JSON in weights.json) that
-  captures interactions the linear model misses.
-
-Leave-one-week-out cross-validation on the practice snapshots: the
-logistic alone averages 0.616, the ensemble 0.701, with every week kind
-up (quiet 0.330 -> 0.451, normal 0.486 -> 0.515, viral 0.648 -> 0.839,
-no-breakout weeks still a perfect 1.000). A calibrated expected-score
-pick-count rule was also evaluated and rejected: it scored no better
-overall and was weaker in quiet weeks, so the decision layer stays the
-simple fitted one. On top of the per-game probabilities we apply two
-rules fitted on the same data:
-
-* a week-kind gate: if the platform-wide daily-visits drift (median over
-  games of last-3-days vs first-3-days) is very weak, the week is a
-  no-breakout week and the correct answer is an empty list;
-* a pick-count cap by drift class, because extra wrong picks inflate the
-  score denominator once the list is longer than the number of breakouts.
-
-Pure standard library, deterministic, no network.
+Model: an equal-weight ensemble of a logistic regression and a small
+gradient-boosted tree ensemble (150 depth-3 trees in weights.json), both
+fitted on the 12 public practice snapshots over 30 trajectory/quality
+features. A platform-wide drift gate detects no-breakout weeks (empty
+answer) and caps the pick count by week kind. Pure standard library,
+deterministic, no network.
 """
 
 import json
@@ -48,9 +25,9 @@ ELIGIBLE_VISITS = 25_000
 TARGET_VISITS = 100_000
 MAX_PICKS = 10
 
-# --- fitted logistic model (trained on the 12 practice snapshots) --------
-# Feature order is the order produced by feature_vector() below; the first
-# weight is the intercept. MU / SD standardise features 1..29.
+# Fitted logistic model (trained on the 12 practice snapshots). Feature
+# order follows feature_vector(); the first weight is the intercept and
+# MU / SD standardise features 1..29.
 WEIGHTS = [
     -4.3421, -0.0711, 0.2848, 1.1179, -1.2589, 0.3816, 0.3935, -0.5137,
     0.5661, 0.5692, 0.1565, 0.4174, -0.4078, 0.8042, 0.3789, 0.1828,
@@ -70,24 +47,22 @@ SD = [
     0.1813, 0.2406, 1.5817, 0.6664, 1.0818,
 ]
 
-# --- fitted decision rules -------------------------------------------------
-NONE_DRIFT = 0.86      # below this platform drift, answer with an empty list
+# Fitted decision rules.
+NONE_DRIFT = 0.86      # below this platform drift, answer with empty list
 QUIET_DRIFT = 0.97     # drift below this: quiet week, cap the picks harder
-NORMAL_DRIFT = 1.15    # drift below this: normal week; above it: viral week
+NORMAL_DRIFT = 1.15    # drift below this: normal week; above it: viral
 PICK_THRESHOLD = 0.25  # minimum model probability for a pick
 CAP_QUIET = 6
 CAP_NORMAL = 8
 CAP_VIRAL = 10
 FALLBACK_PROB = 0.15   # if nothing clears the threshold, still take the
-                       # single best game when it is at least this likely
+                       # single best game when at least this likely
 
 
 def platform_drift(games):
     """Median per-game ratio of last-3-days to first-3-days daily visits.
-
-    Established games are included on purpose: the week kind (viral /
-    normal / quiet / none) is a platform-wide property of the snapshot.
-    """
+    Established games are included on purpose: the week kind is a
+    platform-wide property of the snapshot."""
     ratios = []
     for game in games:
         daily = game.get("daily_visits") or []
@@ -144,8 +119,7 @@ def raw_features(game):
         med_prev = nonzero[0][1]
     spike = max(daily[-1] / max(med_prev, 1.0), 0.05)
 
-    # Slope over the nonzero days inside the last 7 calendar days: how the
-    # game is moving right now, as opposed to over its whole history.
+    # Slope over the nonzero days inside the last 7 calendar days.
     last7 = [(i, v) for i, v in nonzero if i >= n - 7]
     if len(last7) > 1:
         xs7 = [i for i, _ in last7]
@@ -161,9 +135,7 @@ def raw_features(game):
     else:
         slope7 = 0.0
 
-    # Growth consistency: of the adjacent day pairs that both had visits,
-    # the share that went up. Steady growers score high; one-spike wonders
-    # and sawtooth series score low.
+    # Growth consistency: share of adjacent visited day pairs that went up.
     pairs = [
         (daily[i - 1], daily[i])
         for i in range(1, n)
@@ -173,9 +145,7 @@ def raw_features(game):
         sum(1 for a, b in pairs if b > a) / len(pairs) if pairs else 0.5
     )
 
-    # Stability of the recent level: the weakest of the last 3 days
-    # relative to their mean. A breakout base holds its level; a spike
-    # that is already collapsing does not.
+    # Stability of the recent level: weakest of the last 3 days vs mean.
     stab = (min(daily[-3:]) / recent) if recent > 0 else 0.0
 
     total14 = sum(daily)
@@ -201,7 +171,7 @@ def raw_features(game):
 
 
 def feature_vector(f, drift):
-    """The 30-number vector the logistic model was fitted on."""
+    """The 30-number vector the models were fitted on."""
     launch = 1.0 if f["nz"] <= 5 else 0.0
     log_recent = math.log(max(f["recent"], 1.0))
     required = (TARGET_VISITS - f["visits"]) / 30.0  # daily avg still needed
@@ -249,14 +219,14 @@ def breakout_probability(vector):
     return ez / (1.0 + ez)
 
 
-# --- gradient-boosted trees (fitted on the same practice snapshots) ------
+# Gradient-boosted trees (fitted on the same practice snapshots).
 # weights.json holds {"init": f0, "lr": rate, "trees": [...]}. A tree is a
 # nested list: a leaf is [value]; an internal node is
 # [feature, threshold, left, right], where feature indexes the feature
-# vector without its leading 1.0 (0 = log recent level, and so on). The
-# raw score is init + lr * (sum of the leaf values reached); a sigmoid
-# turns it into a probability. If the file cannot be read we fall back to
-# the logistic score alone rather than failing the run.
+# vector without its leading 1.0. The raw score is
+# init + lr * (sum of the leaf values reached); a sigmoid turns it into a
+# probability. If the file cannot be read we fall back to the logistic
+# score alone rather than failing the run.
 def _load_gbm():
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "weights.json")
