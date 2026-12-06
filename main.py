@@ -5,7 +5,7 @@ ranked shortlist (at most 10 ids) of eligible games (visits < 25,000)
 expected to reach 100,000 total visits within 30 days.
 
 Model: an equal-weight ensemble of a logistic regression and a small
-gradient-boosted tree ensemble (150 depth-3 trees in weights.json), both
+gradient-boosted tree ensemble (150 depth-3 trees in weights.txt), both
 fitted on the 12 public practice snapshots over 30 trajectory/quality
 features. A platform-wide drift gate detects no-breakout weeks (empty
 answer) and caps the pick count by week kind. Pure standard library,
@@ -219,21 +219,39 @@ def breakout_probability(vector):
     return ez / (1.0 + ez)
 
 
-# Gradient-boosted trees (fitted on the same practice snapshots).
-# weights.json holds {"init": f0, "lr": rate, "trees": [...]}. A tree is a
-# nested list: a leaf is [value]; an internal node is
-# [feature, threshold, left, right], where feature indexes the feature
-# vector without its leading 1.0. The raw score is
-# init + lr * (sum of the leaf values reached); a sigmoid turns it into a
-# probability. If the file cannot be read we fall back to the logistic
-# score alone rather than failing the run.
+# Gradient-boosted trees (fitted on the same practice snapshots), stored
+# in weights.txt as plain text. The first line holds the initial score
+# and the learning rate. Each following line is one tree in pre-order:
+# an internal node is written "feature:threshold" and a leaf is its
+# value in hundredths as an integer (so -103 means -1.03); feature
+# indexes the feature vector without its leading 1.0. The raw score is
+# init + lr * (sum of the leaf values reached); a sigmoid turns it into
+# a probability. Leaf values were rounded to hundredths after fitting;
+# on the practice snapshots the rounded ensemble ranks every week
+# exactly as the unrounded one does. If the file cannot be read we fall
+# back to the logistic score alone rather than failing the run.
+def _parse_node(tokens, pos):
+    token = tokens[pos]
+    if ":" in token:
+        feature, threshold = token.split(":", 1)
+        left, pos = _parse_node(tokens, pos + 1)
+        right, pos = _parse_node(tokens, pos)
+        return [int(feature), float(threshold), left, right], pos
+    return [int(token) / 100.0], pos + 1
+
+
 def _load_gbm():
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        "weights.json")
+                        "weights.txt")
     try:
         with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
-        return data["init"], data["lr"], data["trees"]
+            lines = [ln.split() for ln in fh if ln.strip()]
+        init, lr = float(lines[0][0]), float(lines[0][1])
+        trees = []
+        for tokens in lines[1:]:
+            tree, _ = _parse_node(tokens, 0)
+            trees.append(tree)
+        return init, lr, trees
     except Exception:
         return None
 
